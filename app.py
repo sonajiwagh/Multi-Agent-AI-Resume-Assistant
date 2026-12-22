@@ -1,6 +1,7 @@
 
 import streamlit as st
 import os
+import tempfile
 
 from dotenv import load_dotenv
 
@@ -12,107 +13,301 @@ from langchain_community.vectorstores import FAISS
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
+from agents.supervisor import build_multi_agent_graph
 
-load_dotenv()
 
-st.title("LangChain + Groq PDF Chatbot")
+# =====================================
+# 1. CONFIGURATION
+# =====================================
 
-# 1. Initialize Groq LLM
-llm = ChatGroq(
-    model="openai/gpt-oss-120b",
-    temperature=0,
-    max_tokens=2048,
-    reasoning_effort="medium"
+load_dotenv(
+    os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        ".env"
+    )
 )
 
-# 2. Initialize free local embeddings
-embeddings = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/all-MiniLM-L6-v2"
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
+if not GROQ_API_KEY:
+
+    st.error("Groq API key not found in .env file!")
+
+    st.stop()
+
+
+st.set_page_config(
+    page_title="Multi-Agent Resume Assistant",
+    page_icon="🤖",
+    layout="wide"
 )
 
-# 3. Upload PDF
+st.title("🤖 Multi-Agent AI Resume Assistant")
+
+st.caption(
+    "Powered by LangChain, LangGraph, Groq, HuggingFace and FAISS"
+)
+
+
+# =====================================
+# 2. INITIALIZE GROQ LLM
+# =====================================
+
+@st.cache_resource
+def get_llm():
+
+    return ChatGroq(
+
+        model="openai/gpt-oss-120b",
+
+        api_key=GROQ_API_KEY,
+
+        temperature=0,
+
+        max_tokens=2048,
+
+        reasoning_effort="medium"
+
+    )
+
+
+llm = get_llm()
+
+
+# =====================================
+# 3. INITIALIZE EMBEDDINGS
+# =====================================
+
+@st.cache_resource
+def get_embeddings():
+
+    return HuggingFaceEmbeddings(
+
+        model_name="sentence-transformers/all-MiniLM-L6-v2"
+
+    )
+
+
+embeddings = get_embeddings()
+
+
+# =====================================
+# 4. PDF PROCESSING AND RETRIEVER
+# =====================================
+
+@st.cache_resource
+def create_retriever(pdf_bytes):
+
+    pdf_path = None
+
+    try:
+
+        with tempfile.NamedTemporaryFile(
+            suffix=".pdf",
+            delete=False
+        ) as temp_file:
+
+            temp_file.write(pdf_bytes)
+
+            pdf_path = temp_file.name
+
+
+        # Load PDF
+        loader = PyPDFLoader(pdf_path)
+
+        documents = loader.load()
+
+
+        # Split documents
+        splitter = RecursiveCharacterTextSplitter(
+
+            chunk_size=1000,
+
+            chunk_overlap=200
+
+        )
+
+        chunks = splitter.split_documents(documents)
+
+        if not chunks:
+
+            raise ValueError(
+                "No readable text found in the PDF."
+            )
+
+
+        # Generate embeddings and create FAISS
+        vectorstore = FAISS.from_documents(
+
+            chunks,
+
+            embeddings
+
+        )
+
+
+        # Create retriever
+        retriever = vectorstore.as_retriever(
+
+            search_kwargs={"k": 3}
+
+        )
+
+        return retriever
+
+    finally:
+
+        if pdf_path and os.path.exists(pdf_path):
+
+            os.remove(pdf_path)
+
+
+# =====================================
+# 5. BUILD MULTI-AGENT GRAPH
+# =====================================
+
+@st.cache_resource
+def get_multi_agent():
+
+    return build_multi_agent_graph()
+
+
+multi_agent = get_multi_agent()
+
+
+# =====================================
+# 6. STREAMLIT PDF UPLOAD
+# =====================================
+
 uploaded_file = st.file_uploader(
-    "Upload your PDF",
+
+    "Upload your Resume PDF",
+
     type=["pdf"]
+
 )
+
 
 if uploaded_file:
 
-    with open("sample.pdf", "wb") as f:
-        f.write(uploaded_file.getbuffer())
+    try:
 
-    # 4. Load document
-    loader = PyPDFLoader("sample.pdf")
-    documents = loader.load()
+        with st.spinner(
+            "Processing PDF and generating embeddings..."
+        ):
 
-    # 5. Split document into chunks
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=200
-    )
+            retriever = create_retriever(
+                uploaded_file.getvalue()
+            )
 
-    chunks = splitter.split_documents(documents)
+        st.success("PDF processed successfully!")
 
-    # 6. Create FAISS vector store
-    vectorstore = FAISS.from_documents(
-        chunks,
-        embeddings
-    )
-
-    retriever = vectorstore.as_retriever(
-        search_kwargs={"k": 3}
-    )
-
-    st.success("PDF processed successfully!")
-
-    # 7. User question
-    question = st.text_input("Ask a question")
-
-    if question:
-
-        # 8. Retrieve relevant documents
-        docs = retriever.invoke(question)
-
-        context = "\n\n".join(
-            doc.page_content for doc in docs
+        st.info(
+            f"Uploaded file: {uploaded_file.name}"
         )
 
-        # 9. Create prompt
-        prompt = ChatPromptTemplate.from_messages([
-            (
-                "system",
-                """You are a helpful assistant.
-                Answer only using the provided context.
-                If the answer is unavailable, say you don't know.
 
-                Context:
-                {context}"""
-            ),
-            ("human", "{question}")
-        ])
+        # =====================================
+        # 7. ASK QUESTION
+        # =====================================
 
-        # 10. Create LangChain chain
-        chain = (
-            prompt
-            | llm
-            | StrOutputParser()
+        question = st.text_input(
+
+            "Ask a question about the candidate",
+
+            placeholder="Example: What are the technical skills?"
+
         )
 
-        # 11. Generate answer
-        with st.spinner("Generating answer..."):
 
-            answer = chain.invoke({
-                "context": context,
-                "question": question
-            })
+        if question:
 
-        st.subheader("Answer")
-        st.write(answer)
+            initial_state = {
 
-        # 12. Show retrieved documents
-        with st.expander("View source documents"):
-            for doc in docs:
-                st.write(doc.page_content)
-                st.write(doc.metadata)
+                "question": question,
+
+                "retriever": retriever,
+
+                "llm": llm,
+
+                "route": "",
+
+                "answer": "",
+
+                "sources": []
+
+            }
+
+
+            # =====================================
+            # 8. EXECUTE MULTI-AGENT WORKFLOW
+            # =====================================
+
+            with st.spinner(
+                "Supervisor and specialist agents are working..."
+            ):
+
+                result = multi_agent.invoke(
+                    initial_state
+                )
+
+
+            # =====================================
+            # 9. DISPLAY RESULTS
+            # =====================================
+
+            st.subheader("Agent Execution")
+
+            agent_names = {
+
+                "resume": "Resume Agent",
+
+                "skills": "Skills Agent",
+
+                "experience": "Experience Agent"
+
+            }
+
+            st.info(
+                f"Selected Agent: "
+                f"{agent_names.get(result['route'], result['route'])}"
+            )
+
+
+            st.subheader("AI Generated Answer")
+
+            st.write(result["answer"])
+
+
+            # =====================================
+            # 10. DISPLAY SOURCE DOCUMENTS
+            # =====================================
+
+            with st.expander("View Retrieved PDF Sources"):
+
+                for doc in result["sources"]:
+
+                    st.write(doc.page_content)
+
+                    st.write(
+                        "Page:",
+                        doc.metadata.get("page", 0) + 1
+                    )
+
+                    st.divider()
+
+
+            # =====================================
+            # 11. DISPLAY LANGGRAPH WORKFLOW
+            # =====================================
+
+            with st.expander("View Agent Architecture"):
+
+                st.code(
+                    multi_agent.get_graph().draw_mermaid(),
+                    language="mermaid"
+                )
+
+    except Exception as e:
+
+        st.error(f"Application error: {e}")
