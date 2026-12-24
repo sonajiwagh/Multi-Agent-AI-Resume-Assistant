@@ -20,6 +20,7 @@ class AgentState(TypedDict):
     route: str
     answer: str
     sources: list
+    mcp_tools: list
 
 
 # =====================================

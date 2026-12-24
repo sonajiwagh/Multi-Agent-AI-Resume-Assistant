@@ -1,7 +1,9 @@
 
-import streamlit as st
+import asyncio
 import os
 import tempfile
+
+import streamlit as st
 
 from dotenv import load_dotenv
 
@@ -14,6 +16,7 @@ from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from agents.supervisor import build_multi_agent_graph
+from agents.mcp_client import invoke_with_mcp
 
 
 # =====================================
@@ -47,6 +50,10 @@ st.title("🤖 Multi-Agent AI Resume Assistant")
 st.caption(
     "Powered by LangChain, LangGraph, Groq, HuggingFace and FAISS"
 )
+
+if os.getenv("MCP_SERVERS_JSON"):
+
+    st.caption("Configured MCP tools are available to the specialist agents.")
 
 
 # =====================================
@@ -96,70 +103,99 @@ embeddings = get_embeddings()
 # =====================================
 
 @st.cache_resource
-def create_retriever(pdf_bytes):
+def create_retriever(pdf_files):
 
-    pdf_path = None
+    all_chunks = []
+    resume_count = len(pdf_files)
 
-    try:
+    for resume_index, (filename, pdf_bytes) in enumerate(pdf_files):
 
-        with tempfile.NamedTemporaryFile(
-            suffix=".pdf",
-            delete=False
-        ) as temp_file:
+        pdf_path = None
 
-            temp_file.write(pdf_bytes)
+        try:
 
-            pdf_path = temp_file.name
+            with tempfile.NamedTemporaryFile(
+                suffix=".pdf",
+                delete=False
+            ) as temp_file:
 
+                temp_file.write(pdf_bytes)
 
-        # Load PDF
-        loader = PyPDFLoader(pdf_path)
+                pdf_path = temp_file.name
 
-        documents = loader.load()
+            # Load PDF
+            loader = PyPDFLoader(pdf_path)
 
+            documents = loader.load()
 
-        # Split documents
-        splitter = RecursiveCharacterTextSplitter(
+            for document in documents:
 
-            chunk_size=1000,
+                document.metadata["source"] = filename
+                document.metadata["resume_index"] = resume_index
 
-            chunk_overlap=200
+            # Split documents
+            splitter = RecursiveCharacterTextSplitter(
 
-        )
+                chunk_size=1000,
 
-        chunks = splitter.split_documents(documents)
+                chunk_overlap=200
 
-        if not chunks:
-
-            raise ValueError(
-                "No readable text found in the PDF."
             )
 
+            chunks = splitter.split_documents(documents)
 
-        # Generate embeddings and create FAISS
-        vectorstore = FAISS.from_documents(
+            if not chunks:
 
-            chunks,
+                raise ValueError(
+                    f"No readable text found in {filename}."
+                )
 
-            embeddings
+            all_chunks.extend(chunks)
 
+        finally:
+
+            if pdf_path and os.path.exists(pdf_path):
+
+                os.remove(pdf_path)
+
+
+    # Generate embeddings and create a shared FAISS index
+    vectorstore = FAISS.from_documents(
+
+        all_chunks,
+
+        embeddings
+
+    )
+
+    # Retrieve relevant chunks from every resume, not just the closest overall.
+    retrievers = [
+        vectorstore.as_retriever(
+            search_kwargs={
+                "k": 3,
+                "filter": {"resume_index": resume_index},
+                "fetch_k": len(all_chunks)
+            }
         )
+        for resume_index in range(resume_count)
+    ]
+
+    return CombinedResumeRetriever(retrievers)
 
 
-        # Create retriever
-        retriever = vectorstore.as_retriever(
+class CombinedResumeRetriever:
 
-            search_kwargs={"k": 3}
+    def __init__(self, retrievers):
 
-        )
+        self.retrievers = retrievers
 
-        return retriever
+    def invoke(self, question):
 
-    finally:
-
-        if pdf_path and os.path.exists(pdf_path):
-
-            os.remove(pdf_path)
+        return [
+            document
+            for retriever in self.retrievers
+            for document in retriever.invoke(question)
+        ]
 
 
 # =====================================
@@ -179,31 +215,39 @@ multi_agent = get_multi_agent()
 # 6. STREAMLIT PDF UPLOAD
 # =====================================
 
-uploaded_file = st.file_uploader(
+uploaded_files = st.file_uploader(
 
-    "Upload your Resume PDF",
+    "Upload Resume PDFs",
 
-    type=["pdf"]
+    type=["pdf"],
+
+    accept_multiple_files=True
 
 )
 
 
-if uploaded_file:
+if uploaded_files:
 
     try:
 
         with st.spinner(
-            "Processing PDF and generating embeddings..."
+            "Processing resumes and generating embeddings..."
         ):
 
             retriever = create_retriever(
-                uploaded_file.getvalue()
+                tuple(
+                    (uploaded_file.name, uploaded_file.getvalue())
+                    for uploaded_file in uploaded_files
+                )
             )
 
-        st.success("PDF processed successfully!")
+        st.success(
+            f"{len(uploaded_files)} resume(s) processed successfully!"
+        )
 
         st.info(
-            f"Uploaded file: {uploaded_file.name}"
+            "Uploaded files: "
+            + ", ".join(uploaded_file.name for uploaded_file in uploaded_files)
         )
 
 
@@ -247,8 +291,8 @@ if uploaded_file:
                 "Supervisor and specialist agents are working..."
             ):
 
-                result = multi_agent.invoke(
-                    initial_state
+                result = asyncio.run(
+                    invoke_with_mcp(multi_agent, initial_state)
                 )
 
 
@@ -283,9 +327,14 @@ if uploaded_file:
             # 10. DISPLAY SOURCE DOCUMENTS
             # =====================================
 
-            with st.expander("View Retrieved PDF Sources"):
+            with st.expander("View Retrieved Resume Sources"):
 
                 for doc in result["sources"]:
+
+                    st.write(
+                        f"Resume {doc.metadata.get('resume_index', 0) + 1}: "
+                        f"{doc.metadata.get('source', 'Unknown file')}"
+                    )
 
                     st.write(doc.page_content)
 
